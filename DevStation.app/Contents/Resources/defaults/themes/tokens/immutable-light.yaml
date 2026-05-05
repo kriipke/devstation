@@ -1,0 +1,34 @@
+name: immutable-light
+
+colors:
+  bg: "#ffffff"
+  bg_alt: "#fafafa"
+  panel: "#f4f4f5"
+  fg: "#09090b"
+  muted: "#71717a"
+
+  accent: "#0066ff"
+  accent_2: "#7c3aed"
+
+  danger: "#dc2626"
+  warning: "#f59e0b"
+  success: "#16a34a"
+  info: "#0891b2"
+
+terminal:
+  black: "#f8fafc"
+  red: "#dc2626"
+  green: "#16a34a"
+  yellow: "#f59e0b"
+  blue: "#0066ff"
+  magenta: "#7c3aed"
+  cyan: "#0891b2"
+  white: "#09090b"
+
+syntax:
+  keyword: "#7c3aed"
+  string: "#16a34a"
+  function: "#0891b2"
+  variable: "#09090b"
+  comment: "#a1a1aa"
+  type: "#f59e0b"

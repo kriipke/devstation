@@ -1,0 +1,16 @@
+#!/bin/zsh
+set -euo pipefail
+
+echo "Updating DevStation userland"
+
+if command -v brew >/dev/null 2>&1 && [[ -f "$DEVSTATION_HOME/Brewfile" ]]; then
+  brew bundle --file "$DEVSTATION_HOME/Brewfile"
+fi
+
+"$DEVSTATION_NVIM" --headless "+Lazy! sync" "+qa" || true
+
+if [[ -x "$DEVSTATION_HOME/bin/devstation-theme-build" ]]; then
+  "$DEVSTATION_HOME/bin/devstation-theme-build"
+fi
+
+echo "Update complete."

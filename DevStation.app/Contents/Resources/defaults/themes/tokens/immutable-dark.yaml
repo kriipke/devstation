@@ -1,0 +1,34 @@
+name: immutable-dark
+
+colors:
+  bg: "#09090b"
+  bg_alt: "#111114"
+  panel: "#18181b"
+  fg: "#f4f4f5"
+  muted: "#a1a1aa"
+
+  accent: "#ccff00"
+  accent_2: "#00e5ff"
+
+  danger: "#ff3366"
+  warning: "#ffcc00"
+  success: "#99ff66"
+  info: "#00e5ff"
+
+terminal:
+  black: "#09090b"
+  red: "#ff3366"
+  green: "#ccff00"
+  yellow: "#ffcc00"
+  blue: "#00aaff"
+  magenta: "#cc66ff"
+  cyan: "#00e5ff"
+  white: "#f4f4f5"
+
+syntax:
+  keyword: "#cc66ff"
+  string: "#ccff00"
+  function: "#00e5ff"
+  variable: "#f4f4f5"
+  comment: "#71717a"
+  type: "#ffcc00"

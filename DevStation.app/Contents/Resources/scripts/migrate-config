@@ -1,0 +1,27 @@
+#!/bin/zsh
+set -euo pipefail
+
+INSTALLED_VERSION="${1:-0}"
+CURRENT_VERSION="${2:-1}"
+
+LOG_FILE="$DEVSTATION_HOME/state/logs/migration-$(date +%Y-%m-%d).log"
+
+echo "Migrating config: $INSTALLED_VERSION -> $CURRENT_VERSION" | tee -a "$LOG_FILE"
+
+migrate_1() {
+  echo "[migrate] Ensuring directory structure..." | tee -a "$LOG_FILE"
+  mkdir -p "$DEVSTATION_HOME/state/logs"
+  mkdir -p "$DEVSTATION_HOME/state/health"
+  mkdir -p "$DEVSTATION_HOME/cache"
+  mkdir -p "$DEVSTATION_HOME/env"
+  mkdir -p "$DEVSTATION_HOME/kitty/sessions"
+  mkdir -p "$DEVSTATION_HOME/nvim/lua/plugins"
+  mkdir -p "$DEVSTATION_HOME/zsh/"{aliases,functions,completions}
+  echo "[migrate] Done." | tee -a "$LOG_FILE"
+}
+
+if [[ "$INSTALLED_VERSION" -lt 1 ]]; then
+  migrate_1
+fi
+
+echo "Migration complete." | tee -a "$LOG_FILE"

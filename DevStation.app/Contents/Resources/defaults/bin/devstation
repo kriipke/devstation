@@ -1,0 +1,48 @@
+#!/bin/zsh
+set -euo pipefail
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  home)
+    echo "$DEVSTATION_HOME"
+    ;;
+
+  edit)
+    "$DEVSTATION_NVIM" "$DEVSTATION_HOME"
+    ;;
+
+  doctor)
+    "$DEVSTATION_HOME/bin/devstation-doctor"
+    ;;
+
+  session)
+    "$DEVSTATION_HOME/bin/devstation-session" "$@"
+    ;;
+
+  theme)
+    "$DEVSTATION_HOME/bin/devstation-theme" "$@"
+    ;;
+
+  update)
+    "$DEVSTATION_HOME/bin/devstation-update"
+    ;;
+
+  reset)
+    "$DEVSTATION_HOME/bin/devstation-reset"
+    ;;
+
+  help|*)
+    cat <<'EOF'
+Usage:
+  devstation home       Print DevStation home
+  devstation edit       Edit DevStation config
+  devstation doctor     Check runtime health
+  devstation session    Launch session picker
+  devstation theme      Manage themes
+  devstation update     Update plugins/tools
+  devstation reset      Backup and reset user config
+EOF
+    ;;
+esac

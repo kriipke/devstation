@@ -1,0 +1,34 @@
+name: high-contrast
+
+colors:
+  bg: "#000000"
+  bg_alt: "#1a1a1a"
+  panel: "#262626"
+  fg: "#ffffff"
+  muted: "#cccccc"
+
+  accent: "#ffff00"
+  accent_2: "#00ffff"
+
+  danger: "#ff0000"
+  warning: "#ffff00"
+  success: "#00ff00"
+  info: "#00ffff"
+
+terminal:
+  black: "#000000"
+  red: "#ff0000"
+  green: "#00ff00"
+  yellow: "#ffff00"
+  blue: "#0000ff"
+  magenta: "#ff00ff"
+  cyan: "#00ffff"
+  white: "#ffffff"
+
+syntax:
+  keyword: "#ff00ff"
+  string: "#00ff00"
+  function: "#00ffff"
+  variable: "#ffffff"
+  comment: "#888888"
+  type: "#ffff00"

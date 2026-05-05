@@ -1,0 +1,27 @@
+#!/bin/zsh
+set -euo pipefail
+
+echo "DevStation Reset"
+echo "This will back up and reset your DevStation config."
+echo
+
+read -r "answer?Are you sure? (yes/no): "
+
+if [[ "$answer" != "yes" ]]; then
+  echo "Aborted."
+  exit 0
+fi
+
+BACKUP_DIR="$DEVSTATION_HOME/backups/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR"
+
+echo "Backing up current config to $BACKUP_DIR..."
+
+[[ -d "$DEVSTATION_HOME/kitty" ]] && mv "$DEVSTATION_HOME/kitty" "$BACKUP_DIR/"
+[[ -d "$DEVSTATION_HOME/nvim" ]] && mv "$DEVSTATION_HOME/nvim" "$BACKUP_DIR/"
+[[ -d "$DEVSTATION_HOME/zsh" ]] && mv "$DEVSTATION_HOME/zsh" "$BACKUP_DIR/"
+[[ -d "$DEVSTATION_HOME/themes" ]] && mv "$DEVSTATION_HOME/themes" "$BACKUP_DIR/"
+
+rm -f "$DEVSTATION_HOME/config-version"
+
+echo "Reset complete. Restart DevStation to regenerate configs."

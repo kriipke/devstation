@@ -1,0 +1,63 @@
+#!/bin/zsh
+set -euo pipefail
+
+echo "DevStation Doctor"
+echo
+
+check_var() {
+  local name="$1"
+  local value="${(P)name:-}"
+
+  if [[ -n "$value" ]]; then
+    printf "ok   %-24s %s\n" "$name" "$value"
+  else
+    printf "miss %-24s\n" "$name"
+  fi
+}
+
+check_cmd() {
+  local cmd="$1"
+
+  if command -v "$cmd" >/dev/null 2>&1; then
+    printf "ok   %-24s %s\n" "$cmd" "$(command -v "$cmd")"
+  else
+    printf "miss %-24s\n" "$cmd"
+  fi
+}
+
+check_file() {
+  local path="$1"
+
+  if [[ -e "$path" ]]; then
+    printf "ok   %s\n" "$path"
+  else
+    printf "miss %s\n" "$path"
+  fi
+}
+
+check_var DEVSTATION_HOME
+check_var DEVSTATION_KITTY
+check_var DEVSTATION_NVIM
+check_var ZDOTDIR
+check_var NVIM_APPNAME
+check_var XDG_CONFIG_HOME
+
+echo
+echo "Bundled tools"
+check_file "$DEVSTATION_KITTY"
+check_file "$DEVSTATION_NVIM"
+check_cmd /bin/zsh
+
+echo
+echo "External tools"
+for cmd in git gh rg fd fzf jq yq bat eza zoxide starship lazygit kubectl helm terraform tofu argocd; do
+  check_cmd "$cmd"
+done
+
+echo
+echo "Neovim health"
+"$DEVSTATION_NVIM" --headless "+checkhealth" "+qa" \
+  > "$DEVSTATION_HOME/state/health/nvim-health.log" 2>&1 || true
+
+echo "Neovim health log:"
+echo "$DEVSTATION_HOME/state/health/nvim-health.log"

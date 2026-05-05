@@ -1,0 +1,1931 @@
+# Objective: Package Neovim, Kitty, and Zsh into a unified macOS `.app`
+
+## Selected architecture
+
+The objective is **Option 2**:
+
+> Build a macOS `.app` bundle that **includes Kitty and Neovim**, uses the **system-provided `/bin/zsh`**, and coordinates all three through a shared runtime contract.
+
+This gives the workstation a real application identity on macOS while avoiding the complexity of bundling and maintaining a full shell distribution. Kitty and Neovim are the controlled runtime components. Zsh remains the stable system shell, but it runs under an isolated configuration root owned by the app.
+
+The resulting app should behave like a lightweight, terminal-native IDE:
+
+```text
+DevStation.app
+  ├── bundles Kitty
+  ├── bundles Neovim
+  ├── uses /bin/zsh
+  ├── owns launch-time environment setup
+  ├── owns shared themes, fonts, icons, and workflow defaults
+  └── stores mutable user config outside the signed app bundle
+```
+
+The `.app` is the **launcher and integration layer**, not a monolithic replacement for the tools themselves.
+
+---
+
+# 1. Core design principle
+
+The app should coordinate the workstation using clear responsibility boundaries:
+
+```text
+macOS .app
+  Owns application identity, launcher, icons, URL/file handling, first-run setup,
+  environment bootstrap, update hooks, and integration with Finder/Dock/Spotlight.
+
+Kitty
+  Owns terminal rendering, tabs, windows, splits, layouts, sessions,
+  terminal-level keybindings, font rendering, and clipboard bridging.
+
+Zsh
+  Owns shell startup, PATH policy, aliases, functions, completions,
+  prompt, shell plugins, and command-line workflow.
+
+Neovim
+  Owns editing, LSP, formatting, linting, diagnostics, git integration,
+  file/project navigation, terminal editor UX, and repo-aware workflows.
+
+Shared app layer
+  Owns theme tokens, environment variables, fonts, icons, clipboard policy,
+  config discovery, session profiles, and workflow commands.
+```
+
+The app should not blur these responsibilities. The goal is **cohesion**, not tight coupling.
+
+---
+
+# 2. Why Option 2 is the correct target
+
+## Bundle Kitty
+
+Kitty should be bundled because it is the visual and interaction shell for the entire workstation. It controls:
+
+* terminal rendering
+* tabs
+* splits
+* keyboard routing
+* clipboard behavior
+* fonts
+* terminal color handling
+* macOS GUI behavior
+* session startup
+
+Bundling Kitty ensures the app launches the same terminal runtime every time, regardless of the user’s globally installed terminal setup.
+
+## Bundle Neovim
+
+Neovim should be bundled because editor version drift can break plugins, LSP behavior, Lua APIs, and Tree-sitter behavior.
+
+Bundling Neovim gives the app a stable editor runtime while still allowing user config and plugins to live outside the app bundle.
+
+## Use system Zsh
+
+Zsh should **not** be bundled initially.
+
+macOS already ships `/bin/zsh`, and using it avoids:
+
+* shell codesigning complications
+* duplicate shell management
+* unexpected login-shell behavior
+* conflicting shell paths
+* extra update burden
+* compatibility surprises with macOS shell startup semantics
+
+The app should instead provide an isolated `ZDOTDIR`, giving DevStation its own shell behavior without replacing the user’s normal shell.
+
+---
+
+# 3. Target bundle layout
+
+The app bundle should look like this:
+
+```text
+DevStation.app/
+└── Contents/
+    ├── Info.plist
+    ├── MacOS/
+    │   └── devstation-launch
+    ├── Resources/
+    │   ├── icon.icns
+    │   ├── kitty.app/
+    │   │   └── Contents/
+    │   │       └── MacOS/
+    │   │           └── kitty
+    │   ├── nvim/
+    │   │   ├── bin/
+    │   │   │   └── nvim
+    │   │   ├── share/
+    │   │   └── lib/
+    │   ├── defaults/
+    │   │   ├── kitty/
+    │   │   ├── nvim/
+    │   │   ├── zsh/
+    │   │   ├── themes/
+    │   │   ├── sessions/
+    │   │   └── bin/
+    │   ├── fonts/
+    │   ├── icons/
+    │   └── scripts/
+```
+
+The app bundle contains:
+
+* the launcher executable
+* bundled Kitty
+* bundled Neovim
+* default configs
+* default themes
+* default session profiles
+* icons
+* fonts
+* helper scripts
+
+It should **not** contain live mutable user state.
+
+---
+
+# 4. Runtime user config layout
+
+Mutable config should live under:
+
+```text
+~/Library/Application Support/DevStation/
+```
+
+Recommended structure:
+
+```text
+~/Library/Application Support/DevStation/
+├── bin/
+│   ├── devstation
+│   ├── devstation-doctor
+│   ├── devstation-update
+│   ├── devstation-reset
+│   └── devstation-session
+├── env/
+│   ├── base.env
+│   ├── paths.env
+│   └── local.env
+├── kitty/
+│   ├── kitty.conf
+│   ├── keymaps.conf
+│   ├── current-theme.conf
+│   └── sessions/
+│       ├── default.conf
+│       ├── platform.conf
+│       ├── gitops.conf
+│       ├── app-dev.conf
+│       └── writing.conf
+├── nvim/
+│   ├── init.lua
+│   ├── lazy-lock.json
+│   ├── lua/
+│   │   ├── core/
+│   │   ├── plugins/
+│   │   ├── lsp/
+│   │   └── devstation/
+│   └── after/
+├── zsh/
+│   ├── .zshenv
+│   ├── .zprofile
+│   ├── .zshrc
+│   ├── .zlogin
+│   ├── functions/
+│   ├── completions/
+│   └── aliases/
+├── themes/
+│   ├── tokens/
+│   │   ├── immutable-dark.yaml
+│   │   ├── immutable-light.yaml
+│   │   └── high-contrast.yaml
+│   └── generated/
+│       ├── kitty/
+│       ├── nvim/
+│       ├── starship/
+│       └── bat/
+├── fonts/
+├── icons/
+├── cache/
+├── state/
+│   ├── logs/
+│   ├── sessions/
+│   └── health/
+└── config-version
+```
+
+This layout makes the app:
+
+* reproducible
+* configurable
+* easy to reset
+* easy to back up
+* safe to codesign
+* compatible with macOS expectations
+* compatible with XDG-style CLI tooling
+
+---
+
+# 5. Launcher responsibility
+
+The launcher is the most important part of the design.
+
+It should:
+
+1. locate the `.app` bundle
+2. locate bundled Kitty
+3. locate bundled Neovim
+4. create the user runtime directory
+5. copy default configs on first run
+6. avoid overwriting user-modified configs
+7. export deterministic environment variables
+8. configure XDG paths
+9. configure `ZDOTDIR`
+10. configure `NVIM_APPNAME`
+11. configure `PATH`
+12. launch bundled Kitty with the app-owned config
+13. pass file/path arguments into Kitty/Neovim when opened from Finder or CLI
+
+Example launcher:
+
+```zsh
+#!/bin/zsh
+set -euo pipefail
+
+APP_NAME="DevStation"
+
+APP_CONTENTS="$(cd "$(dirname "$0")/.." && pwd)"
+APP_RESOURCES="$APP_CONTENTS/Resources"
+
+SUPPORT_DIR="$HOME/Library/Application Support/$APP_NAME"
+DEFAULTS_DIR="$APP_RESOURCES/defaults"
+
+KITTY_BIN="$APP_RESOURCES/kitty.app/Contents/MacOS/kitty"
+NVIM_BIN="$APP_RESOURCES/nvim/bin/nvim"
+
+mkdir -p "$SUPPORT_DIR"
+
+install_default_dir() {
+  local name="$1"
+  local src="$DEFAULTS_DIR/$name"
+  local dst="$SUPPORT_DIR/$name"
+
+  if [[ -d "$src" && ! -e "$dst" ]]; then
+    cp -R "$src" "$dst"
+  fi
+}
+
+install_default_dir "kitty"
+install_default_dir "nvim"
+install_default_dir "zsh"
+install_default_dir "themes"
+install_default_dir "bin"
+
+mkdir -p "$SUPPORT_DIR/state/logs"
+mkdir -p "$SUPPORT_DIR/cache"
+
+export DEVSTATION_HOME="$SUPPORT_DIR"
+export DEVSTATION_APP_CONTENTS="$APP_CONTENTS"
+export DEVSTATION_RESOURCES="$APP_RESOURCES"
+export DEVSTATION_KITTY="$KITTY_BIN"
+export DEVSTATION_NVIM="$NVIM_BIN"
+
+# XDG isolation.
+export XDG_CONFIG_HOME="$SUPPORT_DIR/xdg/config"
+export XDG_DATA_HOME="$SUPPORT_DIR/xdg/data"
+export XDG_CACHE_HOME="$SUPPORT_DIR/xdg/cache"
+export XDG_STATE_HOME="$SUPPORT_DIR/xdg/state"
+
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+
+# Zsh isolation.
+export SHELL="/bin/zsh"
+export ZDOTDIR="$SUPPORT_DIR/zsh"
+
+# Neovim isolation.
+export NVIM_APPNAME="devstation-nvim"
+mkdir -p "$XDG_CONFIG_HOME/$NVIM_APPNAME"
+ln -sfn "$SUPPORT_DIR/nvim" "$XDG_CONFIG_HOME/$NVIM_APPNAME"
+
+# Editor contract.
+export EDITOR="$NVIM_BIN"
+export VISUAL="$NVIM_BIN"
+export GIT_EDITOR="$NVIM_BIN"
+export MANPAGER="$NVIM_BIN +Man!"
+
+# Terminal capability.
+export TERM="xterm-kitty"
+export COLORTERM="truecolor"
+
+# GUI-launched macOS apps do not inherit the interactive shell PATH.
+export PATH="$SUPPORT_DIR/bin:$APP_RESOURCES/nvim/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# Allow user-local env overrides.
+if [[ -f "$SUPPORT_DIR/env/local.env" ]]; then
+  source "$SUPPORT_DIR/env/local.env"
+fi
+
+# Default launch directory.
+TARGET_DIR="$HOME"
+
+if [[ $# -gt 0 ]]; then
+  if [[ -d "$1" ]]; then
+    TARGET_DIR="$1"
+  elif [[ -f "$1" ]]; then
+    TARGET_DIR="$(dirname "$1")"
+  fi
+fi
+
+exec "$KITTY_BIN" \
+  --config "$SUPPORT_DIR/kitty/kitty.conf" \
+  --session "$SUPPORT_DIR/kitty/sessions/default.conf" \
+  --single-instance \
+  --instance-group devstation \
+  --directory "$TARGET_DIR"
+```
+
+The launcher should be treated as the app’s **runtime contract**. Every tool launched inside the app inherits its environment from here.
+
+---
+
+# 6. Environment variable contract
+
+The app should define a predictable environment so Kitty, Zsh, Neovim, Git, language servers, and CLI tools agree about paths and behavior.
+
+Recommended environment:
+
+```zsh
+export DEVSTATION_HOME="$HOME/Library/Application Support/DevStation"
+
+export XDG_CONFIG_HOME="$DEVSTATION_HOME/xdg/config"
+export XDG_DATA_HOME="$DEVSTATION_HOME/xdg/data"
+export XDG_CACHE_HOME="$DEVSTATION_HOME/xdg/cache"
+export XDG_STATE_HOME="$DEVSTATION_HOME/xdg/state"
+
+export ZDOTDIR="$DEVSTATION_HOME/zsh"
+export NVIM_APPNAME="devstation-nvim"
+
+export EDITOR="$DEVSTATION_NVIM"
+export VISUAL="$DEVSTATION_NVIM"
+export GIT_EDITOR="$DEVSTATION_NVIM"
+export PAGER="less -R"
+
+export TERM="xterm-kitty"
+export COLORTERM="truecolor"
+
+export PATH="$DEVSTATION_HOME/bin:$DEVSTATION_RESOURCES/nvim/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+```
+
+The most important variables are:
+
+| Variable          | Purpose                                       |
+| ----------------- | --------------------------------------------- |
+| `DEVSTATION_HOME` | App-owned mutable runtime directory           |
+| `ZDOTDIR`         | Isolated Zsh config root                      |
+| `NVIM_APPNAME`    | Isolated Neovim config namespace              |
+| `XDG_CONFIG_HOME` | Isolated config root for XDG-compatible tools |
+| `XDG_DATA_HOME`   | Isolated app data root                        |
+| `XDG_CACHE_HOME`  | Isolated cache root                           |
+| `XDG_STATE_HOME`  | Isolated runtime state root                   |
+| `EDITOR`          | Default terminal editor                       |
+| `GIT_EDITOR`      | Git commit/rebase editor                      |
+| `TERM`            | Kitty terminal capability                     |
+| `COLORTERM`       | Truecolor terminal support                    |
+
+This prevents DevStation from corrupting or depending on the user’s normal dotfiles.
+
+---
+
+# 7. Zsh strategy
+
+Use macOS `/bin/zsh`.
+
+Do not bundle Zsh at this stage.
+
+The app should isolate shell behavior using:
+
+```zsh
+export ZDOTDIR="$DEVSTATION_HOME/zsh"
+```
+
+Zsh config should be split by responsibility:
+
+```text
+zsh/
+├── .zshenv
+├── .zprofile
+├── .zshrc
+├── .zlogin
+├── aliases/
+│   ├── base.zsh
+│   ├── git.zsh
+│   ├── kubernetes.zsh
+│   └── devops.zsh
+├── functions/
+│   ├── devstation.zsh
+│   ├── projects.zsh
+│   ├── kubernetes.zsh
+│   └── git.zsh
+└── completions/
+```
+
+## `.zshenv`
+
+Keep this minimal. It runs for all Zsh invocations.
+
+```zsh
+export DEVSTATION_HOME="${DEVSTATION_HOME:-$HOME/Library/Application Support/DevStation}"
+
+export EDITOR="${EDITOR:-nvim}"
+export VISUAL="${VISUAL:-nvim}"
+export GIT_EDITOR="${GIT_EDITOR:-nvim}"
+
+export COLORTERM="truecolor"
+export HOMEBREW_NO_AUTO_UPDATE=1
+```
+
+## `.zprofile`
+
+Use this for login shell setup.
+
+```zsh
+# Homebrew path discovery.
+if [[ -x /opt/homebrew/bin/brew ]]; then
+  eval "$(/opt/homebrew/bin/brew shellenv)"
+elif [[ -x /usr/local/bin/brew ]]; then
+  eval "$(/usr/local/bin/brew shellenv)"
+fi
+
+# Local user overrides.
+if [[ -f "$DEVSTATION_HOME/env/local.env" ]]; then
+  source "$DEVSTATION_HOME/env/local.env"
+fi
+```
+
+## `.zshrc`
+
+Use this for interactive shell UX.
+
+```zsh
+setopt AUTO_CD
+setopt AUTO_PUSHD
+setopt PUSHD_IGNORE_DUPS
+setopt HIST_IGNORE_ALL_DUPS
+setopt SHARE_HISTORY
+setopt EXTENDED_HISTORY
+setopt INTERACTIVE_COMMENTS
+setopt PROMPT_SUBST
+
+HISTFILE="$DEVSTATION_HOME/state/zsh_history"
+HISTSIZE=50000
+SAVEHIST=50000
+
+# Prompt.
+if command -v starship >/dev/null 2>&1; then
+  eval "$(starship init zsh)"
+fi
+
+# Navigation.
+if command -v zoxide >/dev/null 2>&1; then
+  eval "$(zoxide init zsh)"
+fi
+
+if command -v fzf >/dev/null 2>&1; then
+  source <(fzf --zsh 2>/dev/null)
+fi
+
+# Aliases.
+for file in "$ZDOTDIR"/aliases/*.zsh; do
+  [[ -f "$file" ]] && source "$file"
+done
+
+# Functions.
+for file in "$ZDOTDIR"/functions/*.zsh; do
+  [[ -f "$file" ]] && source "$file"
+done
+```
+
+---
+
+# 8. Zsh aliases and functions
+
+## Base aliases
+
+```zsh
+alias vim='nvim'
+alias vi='nvim'
+alias v='nvim'
+alias lg='lazygit'
+
+alias ls='eza --icons --group-directories-first'
+alias ll='eza -lah --icons --group-directories-first'
+alias la='eza -lah --icons --group-directories-first'
+alias tree='eza --tree --icons'
+
+alias cat='bat'
+alias grep='rg'
+```
+
+## DevOps aliases
+
+```zsh
+alias k='kubectl'
+alias kgp='kubectl get pods'
+alias kgs='kubectl get svc'
+alias kgn='kubectl get nodes'
+alias kctx='kubectx'
+alias kns='kubens'
+
+alias h='helm'
+alias tf='terraform'
+alias tofu='tofu'
+alias argo='argocd'
+```
+
+## DevStation functions
+
+```zsh
+devstation-root() {
+  cd "$DEVSTATION_HOME"
+}
+
+devstation-edit() {
+  "$DEVSTATION_NVIM" "$DEVSTATION_HOME"
+}
+
+devstation-logs() {
+  cd "$DEVSTATION_HOME/state/logs"
+}
+
+devstation-reload-kitty() {
+  kill -SIGUSR1 "$KITTY_PID"
+}
+
+devstation-session() {
+  local session
+
+  session="$(
+    find "$DEVSTATION_HOME/kitty/sessions" \
+      -maxdepth 1 \
+      -type f \
+      -name '*.conf' \
+      | sort \
+      | fzf
+  )"
+
+  [[ -n "$session" ]] || return 1
+
+  "$DEVSTATION_KITTY" \
+    --config "$DEVSTATION_HOME/kitty/kitty.conf" \
+    --session "$session" \
+    --single-instance \
+    --instance-group devstation
+}
+```
+
+---
+
+# 9. Kitty configuration
+
+Kitty is the outer interactive shell for the workstation. Its config should make the app feel like a coherent terminal IDE.
+
+Recommended files:
+
+```text
+kitty/
+├── kitty.conf
+├── keymaps.conf
+├── current-theme.conf
+└── sessions/
+    ├── default.conf
+    ├── platform.conf
+    ├── app-dev.conf
+    └── gitops.conf
+```
+
+## `kitty.conf`
+
+```conf
+# Identity
+window_title_format DevStation: {title}
+tab_title_template "{index}: {title}"
+
+# Shell
+shell /bin/zsh -l
+
+# Font
+font_family JetBrainsMono Nerd Font
+bold_font auto
+italic_font auto
+bold_italic_font auto
+font_size 14.0
+
+# Layout
+enabled_layouts splits,tall,stack
+remember_window_size yes
+initial_window_width 140c
+initial_window_height 42c
+window_padding_width 4
+placement_strategy center
+
+# Cursor
+cursor_shape block
+cursor_blink_interval 0.6
+
+# Scrollback
+scrollback_lines 20000
+wheel_scroll_multiplier 3.0
+
+# Terminal
+term xterm-kitty
+shell_integration enabled
+
+# macOS behavior
+macos_option_as_alt yes
+macos_quit_when_last_window_closed yes
+macos_hide_from_tasks no
+macos_titlebar_color background
+macos_show_window_title_in all
+
+# Clipboard
+copy_on_select no
+strip_trailing_spaces smart
+clipboard_control write-clipboard write-primary read-clipboard-ask
+
+# Theme
+include current-theme.conf
+
+# Keymaps
+include keymaps.conf
+```
+
+The key choice here is that Kitty owns terminal UI behavior, while Zsh owns shell behavior and Neovim owns editor behavior.
+
+---
+
+# 10. Unified keybinding policy
+
+The app should define a single interaction model across Kitty, Zsh, and Neovim.
+
+## Global interaction model
+
+| Intent           | Kitty        | Zsh                  | Neovim                |
+| ---------------- | ------------ | -------------------- | --------------------- |
+| New shell tab    | `⌘T`         | n/a                  | n/a                   |
+| Close tab        | `⌘W`         | n/a                  | n/a                   |
+| Vertical split   | `⌘D`         | n/a                  | optional editor split |
+| Horizontal split | `⇧⌘D`        | n/a                  | optional editor split |
+| Open editor      | `⌘E`         | `$EDITOR`            | current project       |
+| Open config      | `⌘,`         | `devstation-edit`    | edit app config       |
+| Project switch   | `⇧⌘P`        | `zoxide` + `fzf`     | Telescope projects    |
+| Copy             | `⌘C` / `⇧⌘C` | `clipcopy`           | system register       |
+| Paste            | `⌘V` / `⇧⌘V` | `clippaste`          | system register       |
+| Find file        | n/a          | `fzf`                | Telescope / fzf-lua   |
+| Git UI           | n/a          | `lazygit`            | Neogit / Diffview     |
+| Session switch   | `⌘⇧S`        | `devstation-session` | session restore       |
+
+## `keymaps.conf`
+
+```conf
+# Tabs
+map cmd+t new_tab
+map cmd+w close_tab
+map cmd+shift+] next_tab
+map cmd+shift+[ previous_tab
+
+# Splits
+map cmd+d launch --location=vsplit --cwd=current
+map cmd+shift+d launch --location=hsplit --cwd=current
+
+# Same-directory shell
+map cmd+enter launch --cwd=current
+
+# Open Neovim in current cwd
+map cmd+e launch --cwd=current --type=tab --tab-title Editor nvim .
+
+# Open DevStation config
+map cmd+, launch --type=tab --tab-title Config nvim "$DEVSTATION_HOME"
+
+# Project switcher
+map cmd+shift+p launch --type=tab --tab-title Project zsh -lc 'cd "$(zoxide query -i)" && nvim .'
+
+# Session switcher
+map cmd+shift+s launch --type=tab --tab-title Sessions zsh -lc 'devstation-session'
+
+# Git UI
+map cmd+g launch --cwd=current --type=tab --tab-title Git lazygit
+
+# Kubernetes scratch tab
+map cmd+k launch --cwd=current --type=tab --tab-title Kubernetes zsh -lc 'kubectl config current-context; exec zsh -l'
+
+# Reload Kitty config
+map cmd+shift+r load_config_file
+
+# Clipboard
+map cmd+shift+c copy_to_clipboard
+map cmd+shift+v paste_from_clipboard
+```
+
+Use `⌘` for macOS-native terminal operations and `<leader>` for Neovim operations. Avoid overloading the same key combination at both layers unless the behavior is intentionally aligned.
+
+---
+
+# 11. Neovim configuration
+
+Neovim should run as the bundled editor under a dedicated app namespace:
+
+```zsh
+export NVIM_APPNAME="devstation-nvim"
+```
+
+The config should live at:
+
+```text
+~/Library/Application Support/DevStation/nvim
+```
+
+The launcher symlinks it into:
+
+```text
+$XDG_CONFIG_HOME/devstation-nvim
+```
+
+## Recommended Neovim layout
+
+```text
+nvim/
+├── init.lua
+├── lazy-lock.json
+├── lua/
+│   ├── core/
+│   │   ├── options.lua
+│   │   ├── keymaps.lua
+│   │   ├── autocmds.lua
+│   │   └── diagnostics.lua
+│   ├── plugins/
+│   │   ├── init.lua
+│   │   ├── editor.lua
+│   │   ├── git.lua
+│   │   ├── lsp.lua
+│   │   ├── completion.lua
+│   │   ├── treesitter.lua
+│   │   ├── devops.lua
+│   │   └── ui.lua
+│   └── devstation/
+│       ├── paths.lua
+│       ├── theme.lua
+│       └── commands.lua
+└── after/
+```
+
+## `init.lua`
+
+```lua
+require("core.options")
+require("core.keymaps")
+require("core.autocmds")
+require("core.diagnostics")
+require("plugins")
+```
+
+## Core options
+
+```lua
+vim.g.mapleader = " "
+vim.g.maplocalleader = "\\"
+
+vim.opt.termguicolors = true
+vim.opt.mouse = "a"
+vim.opt.clipboard = "unnamedplus"
+
+vim.opt.number = true
+vim.opt.relativenumber = true
+vim.opt.signcolumn = "yes"
+
+vim.opt.splitright = true
+vim.opt.splitbelow = true
+
+vim.opt.expandtab = true
+vim.opt.shiftwidth = 2
+vim.opt.tabstop = 2
+vim.opt.smartindent = true
+
+vim.opt.ignorecase = true
+vim.opt.smartcase = true
+
+vim.opt.updatetime = 250
+vim.opt.timeoutlen = 400
+
+vim.opt.undofile = true
+vim.opt.swapfile = false
+vim.opt.backup = false
+
+vim.opt.scrolloff = 8
+vim.opt.sidescrolloff = 8
+```
+
+## Disable unused providers unless needed
+
+```lua
+vim.g.loaded_python3_provider = 0
+vim.g.loaded_ruby_provider = 0
+vim.g.loaded_perl_provider = 0
+vim.g.loaded_node_provider = 0
+```
+
+Enable them only if your actual plugin stack requires them.
+
+---
+
+# 12. Neovim plugin choices
+
+Use a plugin set that supports DevOps/platform engineering workflows without turning the editor into an overloaded distribution.
+
+## Core plugin stack
+
+| Area            | Recommended tool                        |
+| --------------- | --------------------------------------- |
+| Plugin manager  | `lazy.nvim`                             |
+| Fuzzy finder    | `fzf-lua` or `telescope.nvim`           |
+| File editing    | `oil.nvim`                              |
+| Git signs       | `gitsigns.nvim`                         |
+| Git diff/review | `diffview.nvim`                         |
+| Git UI          | `neogit` or external `lazygit`          |
+| Completion      | `blink.cmp` or `nvim-cmp`               |
+| LSP config      | `nvim-lspconfig`                        |
+| Tool installer  | `mason.nvim`                            |
+| Formatting      | `conform.nvim`                          |
+| Linting         | `nvim-lint`                             |
+| Syntax          | `nvim-treesitter`                       |
+| Key help        | `which-key.nvim`                        |
+| Statusline      | `lualine.nvim`                          |
+| Diagnostics UI  | `trouble.nvim`                          |
+| Sessions        | `persistence.nvim`                      |
+| Terminal        | native `:terminal` or `toggleterm.nvim` |
+
+## DevOps-oriented additions
+
+| Area            | Plugin/tool                                   |
+| --------------- | --------------------------------------------- |
+| YAML            | `yaml-language-server`                        |
+| Kubernetes YAML | schema-aware YAML LSP config                  |
+| Helm            | `helm-ls`                                     |
+| Terraform       | `terraform-ls`                                |
+| Dockerfile      | `dockerfile-language-server`                  |
+| Bash            | `bash-language-server`, `shellcheck`, `shfmt` |
+| Go              | `gopls`, `goimports`, `golangci-lint`         |
+| JSON            | `json-lsp`, `jq`                              |
+| Markdown        | `marksman`, `markdownlint-cli2`               |
+| Lua             | `lua-language-server`, `stylua`               |
+
+Recommended CLI dependencies:
+
+```bash
+brew install \
+  git gh jq yq ripgrep fd fzf bat eza zoxide starship direnv \
+  lazygit \
+  kubectl kubectx helm kustomize stern argocd \
+  terraform opentofu tflint \
+  shellcheck shfmt \
+  go node python uv \
+  stylua markdownlint-cli2
+```
+
+Because Neovim is bundled but external tools may come from Homebrew, `devstation-doctor` should clearly report which tools are bundled and which are external.
+
+---
+
+# 13. Clipboard strategy
+
+Clipboard behavior should be deliberate because macOS, terminals, SSH sessions, Neovim registers, and shell commands can otherwise behave inconsistently.
+
+## Policy
+
+| Context         | Behavior                                          |
+| --------------- | ------------------------------------------------- |
+| Kitty selection | explicit copy only                                |
+| Kitty paste     | use macOS paste binding                           |
+| Zsh copy        | `clipcopy` helper                                 |
+| Zsh paste       | `clippaste` helper                                |
+| Neovim local    | `clipboard=unnamedplus`                           |
+| Neovim remote   | OSC52 or Kitty clipboard kitten                   |
+| SSH sessions    | prefer Kitty clipboard integration where possible |
+
+## Shell helpers
+
+```zsh
+clipcopy() {
+  if command -v kitten >/dev/null 2>&1; then
+    kitten clipboard
+  else
+    pbcopy
+  fi
+}
+
+clippaste() {
+  if command -v kitten >/dev/null 2>&1; then
+    kitten clipboard --get-clipboard
+  else
+    pbpaste
+  fi
+}
+```
+
+## Neovim clipboard defaults
+
+```lua
+vim.opt.clipboard = "unnamedplus"
+
+vim.keymap.set({ "n", "x" }, "<leader>y", '"+y', { desc = "Copy to system clipboard" })
+vim.keymap.set("n", "<leader>Y", '"+Y', { desc = "Copy line to system clipboard" })
+vim.keymap.set({ "n", "x" }, "<leader>p", '"+p', { desc = "Paste from system clipboard" })
+```
+
+The app should make local clipboard behavior simple and predictable, then provide explicit helpers for SSH/remote cases.
+
+---
+
+# 14. Font and icon strategy
+
+The app should bundle at least one Nerd Font so the terminal, prompt, file listing, and Neovim UI render consistently.
+
+Recommended default:
+
+```text
+JetBrainsMono Nerd Font
+```
+
+Alternative strong choices:
+
+```text
+IosevkaTerm Nerd Font
+CommitMono Nerd Font
+Berkeley Mono Nerd Font
+CaskaydiaCove Nerd Font
+```
+
+Recommended policy:
+
+```text
+DevStation.app bundles fonts as resources.
+First launch copies fonts into the app support directory.
+The app can optionally install fonts into ~/Library/Fonts/DevStation.
+Kitty references the font by family name.
+Neovim plugins assume Nerd Font glyph support.
+```
+
+Kitty config:
+
+```conf
+font_family JetBrainsMono Nerd Font
+bold_font auto
+italic_font auto
+bold_italic_font auto
+font_size 14.0
+```
+
+Prompt/file tools that benefit from icons:
+
+```text
+starship
+eza
+lazygit
+nvim-web-devicons
+oil.nvim
+neo-tree.nvim
+lualine.nvim
+```
+
+---
+
+# 15. Theme system
+
+The app should use a **single token source** for colors and generate theme files for every layer.
+
+## Theme source
+
+```text
+themes/
+└── tokens/
+    ├── immutable-dark.yaml
+    ├── immutable-light.yaml
+    └── high-contrast.yaml
+```
+
+Example token file:
+
+```yaml
+name: immutable-dark
+
+colors:
+  bg: "#09090b"
+  bg_alt: "#111114"
+  panel: "#18181b"
+  fg: "#f4f4f5"
+  muted: "#a1a1aa"
+
+  accent: "#ccff00"
+  accent_2: "#00e5ff"
+
+  danger: "#ff3366"
+  warning: "#ffcc00"
+  success: "#99ff66"
+  info: "#00e5ff"
+
+terminal:
+  black: "#09090b"
+  red: "#ff3366"
+  green: "#ccff00"
+  yellow: "#ffcc00"
+  blue: "#00aaff"
+  magenta: "#cc66ff"
+  cyan: "#00e5ff"
+  white: "#f4f4f5"
+
+syntax:
+  keyword: "#cc66ff"
+  string: "#ccff00"
+  function: "#00e5ff"
+  variable: "#f4f4f5"
+  comment: "#71717a"
+  type: "#ffcc00"
+```
+
+## Generated outputs
+
+```text
+themes/generated/
+├── kitty/current-theme.conf
+├── nvim/devstation-theme.lua
+├── starship/starship.toml
+├── bat/DevStation.tmTheme
+└── dircolors/LS_COLORS
+```
+
+## Theme generation command
+
+```zsh
+devstation-theme-build() {
+  "$DEVSTATION_HOME/bin/themegen" \
+    --input "$DEVSTATION_HOME/themes/tokens/immutable-dark.yaml" \
+    --kitty "$DEVSTATION_HOME/kitty/current-theme.conf" \
+    --nvim "$DEVSTATION_HOME/nvim/lua/devstation/generated_theme.lua" \
+    --starship "$DEVSTATION_HOME/starship.toml"
+}
+```
+
+The theme system should make Kitty, Neovim, shell prompt, file listings, and bat output look like one product.
+
+---
+
+# 16. Session management
+
+Kitty should own terminal session layout. Neovim should own editor session state.
+
+## Default Kitty sessions
+
+```text
+kitty/sessions/
+├── default.conf
+├── app-dev.conf
+├── platform.conf
+├── gitops.conf
+├── writing.conf
+└── music-tools.conf
+```
+
+## `default.conf`
+
+```conf
+new_tab shell
+layout splits
+cd ~
+launch --title Shell /bin/zsh -l
+
+new_tab workspace
+layout tall
+cd ~/Code
+launch --title Editor nvim .
+launch --title Git lazygit
+launch --title Shell /bin/zsh -l
+```
+
+## `platform.conf`
+
+```conf
+new_tab platform
+layout splits
+cd ~/Code/platform
+launch --title Editor nvim .
+launch --title Kube /bin/zsh -lc 'kubectl config current-context; kubectl get pods -A; exec zsh -l'
+launch --title Logs /bin/zsh -lc 'stern . -A; exec zsh -l'
+
+new_tab gitops
+layout tall
+cd ~/Code/gitops
+launch --title GitOps nvim .
+launch --title Argo /bin/zsh -lc 'argocd app list; exec zsh -l'
+launch --title Git lazygit
+```
+
+## `app-dev.conf`
+
+```conf
+new_tab app
+layout splits
+cd ~/Code
+launch --title Editor nvim .
+launch --title Server /bin/zsh -l
+launch --title Tests /bin/zsh -l
+launch --title Git lazygit
+```
+
+## Neovim session plugin
+
+Use `persistence.nvim` or equivalent.
+
+Expected behavior:
+
+* Kitty restores terminal layout
+* Neovim restores project editor state
+* Zsh restores history and navigation context
+* Git tools open in the same working directory
+
+This creates a clean layered model:
+
+```text
+Kitty session = workstation layout
+Neovim session = editor state
+Zsh history = command state
+Git/lazygit = repo state
+```
+
+---
+
+# 17. macOS app integrations
+
+The `.app` should feel like a native macOS application, even though it launches a terminal-native workflow.
+
+## `Info.plist` basics
+
+```xml
+<key>CFBundleName</key>
+<string>DevStation</string>
+
+<key>CFBundleDisplayName</key>
+<string>DevStation</string>
+
+<key>CFBundleIdentifier</key>
+<string>studio.ziinc.devstation</string>
+
+<key>CFBundleExecutable</key>
+<string>devstation-launch</string>
+
+<key>CFBundleIconFile</key>
+<string>AppIcon</string>
+
+<key>LSMinimumSystemVersion</key>
+<string>14.0</string>
+```
+
+## Supported macOS behaviors
+
+The app should support:
+
+* Dock launch
+* Spotlight launch
+* Finder “Open With”
+* dragging a folder onto the app icon
+* `open -a DevStation ~/Code/my-project`
+* optional URL scheme: `devstation://open?path=...`
+* optional file extension: `.devstation`
+* optional Finder service: “Open in DevStation”
+* optional Shortcuts action
+
+## Path handling behavior
+
+When opening a folder:
+
+```text
+open -a DevStation ~/Code/my-service
+```
+
+Expected result:
+
+```text
+Kitty opens in ~/Code/my-service
+Default session starts
+Neovim can be launched in that directory
+Shell inherits the same cwd
+```
+
+When opening a file:
+
+```text
+open -a DevStation ~/Code/my-service/README.adoc
+```
+
+Expected result:
+
+```text
+Kitty opens in ~/Code/my-service
+Neovim opens README.adoc
+```
+
+This requires argument handling in the launcher.
+
+---
+
+# 18. App-owned command interface
+
+Install a `devstation` command into:
+
+```text
+~/Library/Application Support/DevStation/bin/devstation
+```
+
+Example:
+
+```zsh
+#!/bin/zsh
+set -euo pipefail
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  home)
+    echo "$DEVSTATION_HOME"
+    ;;
+
+  edit)
+    "$DEVSTATION_NVIM" "$DEVSTATION_HOME"
+    ;;
+
+  doctor)
+    "$DEVSTATION_HOME/bin/devstation-doctor"
+    ;;
+
+  session)
+    "$DEVSTATION_HOME/bin/devstation-session" "$@"
+    ;;
+
+  theme)
+    "$DEVSTATION_HOME/bin/devstation-theme" "$@"
+    ;;
+
+  update)
+    "$DEVSTATION_HOME/bin/devstation-update"
+    ;;
+
+  reset)
+    "$DEVSTATION_HOME/bin/devstation-reset"
+    ;;
+
+  help|*)
+    cat <<'EOF'
+Usage:
+  devstation home       Print DevStation home
+  devstation edit       Edit DevStation config
+  devstation doctor     Check runtime health
+  devstation session    Launch session picker
+  devstation theme      Manage themes
+  devstation update     Update plugins/tools
+  devstation reset      Backup and reset user config
+EOF
+    ;;
+esac
+```
+
+This turns the environment into an operable workstation rather than a loose collection of config files.
+
+---
+
+# 19. Health checks
+
+Add `devstation-doctor`.
+
+It should validate:
+
+* app paths
+* bundled Kitty exists
+* bundled Neovim exists
+* `/bin/zsh` exists
+* `ZDOTDIR` is set
+* `NVIM_APPNAME` is set
+* XDG paths exist
+* Kitty config exists
+* Neovim config exists
+* Zsh config exists
+* font availability
+* clipboard helpers
+* Homebrew availability
+* required CLI tools
+* optional DevOps tools
+* Neovim health
+* LSP health
+* plugin health
+
+Example:
+
+```zsh
+#!/bin/zsh
+set -euo pipefail
+
+echo "DevStation Doctor"
+echo
+
+check_var() {
+  local name="$1"
+  local value="${(P)name:-}"
+
+  if [[ -n "$value" ]]; then
+    printf "ok   %-24s %s\n" "$name" "$value"
+  else
+    printf "miss %-24s\n" "$name"
+  fi
+}
+
+check_cmd() {
+  local cmd="$1"
+
+  if command -v "$cmd" >/dev/null 2>&1; then
+    printf "ok   %-24s %s\n" "$cmd" "$(command -v "$cmd")"
+  else
+    printf "miss %-24s\n" "$cmd"
+  fi
+}
+
+check_file() {
+  local path="$1"
+
+  if [[ -e "$path" ]]; then
+    printf "ok   %s\n" "$path"
+  else
+    printf "miss %s\n" "$path"
+  fi
+}
+
+check_var DEVSTATION_HOME
+check_var DEVSTATION_KITTY
+check_var DEVSTATION_NVIM
+check_var ZDOTDIR
+check_var NVIM_APPNAME
+check_var XDG_CONFIG_HOME
+
+echo
+echo "Bundled tools"
+check_file "$DEVSTATION_KITTY"
+check_file "$DEVSTATION_NVIM"
+check_cmd /bin/zsh
+
+echo
+echo "External tools"
+for cmd in git gh rg fd fzf jq yq bat eza zoxide starship lazygit kubectl helm terraform tofu argocd; do
+  check_cmd "$cmd"
+done
+
+echo
+echo "Neovim health"
+"$DEVSTATION_NVIM" --headless "+checkhealth" "+qa" \
+  > "$DEVSTATION_HOME/state/health/nvim-health.log" 2>&1 || true
+
+echo "Neovim health log:"
+echo "$DEVSTATION_HOME/state/health/nvim-health.log"
+```
+
+---
+
+# 20. Update strategy
+
+Because the app bundles Kitty and Neovim, updates need to distinguish between:
+
+| Layer           | Update mechanism         |
+| --------------- | ------------------------ |
+| App bundle      | replace `.app`           |
+| Bundled Kitty   | app release              |
+| Bundled Neovim  | app release              |
+| Default configs | app release              |
+| User configs    | migration scripts        |
+| Neovim plugins  | `lazy.nvim` sync         |
+| LSP/tooling     | `mason.nvim` or Homebrew |
+| CLI tools       | Homebrew                 |
+| Themes          | token regeneration       |
+| Sessions        | user-editable config     |
+
+Recommended commands:
+
+```zsh
+devstation-update
+devstation-update-plugins
+devstation-update-tools
+devstation-update-themes
+devstation-migrate
+```
+
+Example:
+
+```zsh
+devstation-update() {
+  echo "Updating DevStation userland"
+
+  if command -v brew >/dev/null 2>&1 && [[ -f "$DEVSTATION_HOME/Brewfile" ]]; then
+    brew bundle --file "$DEVSTATION_HOME/Brewfile"
+  fi
+
+  "$DEVSTATION_NVIM" --headless "+Lazy! sync" "+qa" || true
+
+  if [[ -x "$DEVSTATION_HOME/bin/devstation-theme-build" ]]; then
+    "$DEVSTATION_HOME/bin/devstation-theme-build"
+  fi
+}
+```
+
+The app should not auto-mutate user config silently. It should provide explicit migration commands.
+
+---
+
+# 21. Config versioning and migrations
+
+Add:
+
+```text
+~/Library/Application Support/DevStation/config-version
+```
+
+Example:
+
+```text
+1
+```
+
+On launch:
+
+```zsh
+CURRENT_VERSION="1"
+INSTALLED_VERSION="$(cat "$SUPPORT_DIR/config-version" 2>/dev/null || echo 0)"
+
+if [[ "$INSTALLED_VERSION" -lt "$CURRENT_VERSION" ]]; then
+  "$APP_RESOURCES/scripts/migrate-config" "$INSTALLED_VERSION" "$CURRENT_VERSION"
+  echo "$CURRENT_VERSION" > "$SUPPORT_DIR/config-version"
+fi
+```
+
+Migration scripts should:
+
+* create missing files
+* avoid overwriting modified files
+* write `.new` files when conflicts exist
+* log all changes
+* keep backups
+* be idempotent
+
+Example:
+
+```text
+state/logs/migration-2026-05-04.log
+```
+
+---
+
+# 22. Codesigning and notarization considerations
+
+Because this architecture bundles Kitty and Neovim, distribution requires more care than a thin wrapper.
+
+The release process should eventually include:
+
+```text
+1. Build DevStation.app
+2. Include bundled Kitty.app
+3. Include bundled Neovim runtime
+4. Ensure executable bits are correct
+5. Codesign nested binaries first
+6. Codesign nested app bundles
+7. Codesign DevStation.app
+8. Notarize
+9. Staple notarization ticket
+10. Package as DMG or ZIP
+```
+
+Important packaging constraints:
+
+* do not write mutable state inside `DevStation.app`
+* do not self-modify bundled binaries
+* do not update bundled Kitty/Neovim in-place
+* do not let plugin managers write into `Contents/Resources`
+* keep user config in Application Support
+* keep caches outside the app bundle
+
+The signed app should remain immutable after installation.
+
+---
+
+# 23. Homebrew and external tools
+
+Even though Kitty and Neovim are bundled, most developer tools should remain external.
+
+External tools should include:
+
+```text
+git
+gh
+go
+node
+python
+uv
+jq
+yq
+ripgrep
+fd
+fzf
+bat
+eza
+zoxide
+starship
+direnv
+lazygit
+kubectl
+kubectx
+helm
+kustomize
+stern
+argocd
+terraform
+opentofu
+tflint
+shellcheck
+shfmt
+stylua
+markdownlint-cli2
+```
+
+Manage them with a `Brewfile`:
+
+```ruby
+brew "git"
+brew "gh"
+brew "go"
+brew "node"
+brew "python"
+brew "uv"
+
+brew "jq"
+brew "yq"
+brew "ripgrep"
+brew "fd"
+brew "fzf"
+brew "bat"
+brew "eza"
+brew "zoxide"
+brew "starship"
+brew "direnv"
+brew "lazygit"
+
+brew "kubectl"
+brew "kubectx"
+brew "helm"
+brew "kustomize"
+brew "stern"
+brew "argocd"
+
+brew "terraform"
+brew "opentofu"
+brew "tflint"
+
+brew "shellcheck"
+brew "shfmt"
+brew "stylua"
+brew "markdownlint-cli2"
+```
+
+This keeps the app portable enough without turning it into a massive dependency distribution.
+
+---
+
+# 24. Recommended Neovim LSP profile
+
+For a DevOps-minded workstation, include first-class support for:
+
+| Language/config    | LSP/tooling                                                |
+| ------------------ | ---------------------------------------------------------- |
+| Go                 | `gopls`, `goimports`, `golangci-lint`                      |
+| Lua                | `lua-language-server`, `stylua`                            |
+| Python             | `pyright`, `ruff`, `black` or `ruff format`                |
+| TypeScript         | `typescript-language-server`, `prettier`                   |
+| JSON               | `json-lsp`, `jq`                                           |
+| YAML               | `yaml-language-server`, schema mappings                    |
+| Helm               | `helm-ls`                                                  |
+| Terraform/OpenTofu | `terraform-ls`, `tflint`                                   |
+| Dockerfile         | `dockerfile-language-server`                               |
+| Bash/Zsh           | `bash-language-server`, `shellcheck`, `shfmt`              |
+| Markdown/AsciiDoc  | `marksman`, `markdownlint-cli2`, optional AsciiDoc tooling |
+
+This profile matches a Kubernetes/GitOps/platform-engineering workstation better than a general-purpose programming IDE.
+
+---
+
+# 25. Project workflow design
+
+The app should make common workflows one command or keybinding away.
+
+## Open current project
+
+```zsh
+v .
+```
+
+## Switch project
+
+```zsh
+p() {
+  local dir
+  dir="$(zoxide query -i)"
+  [[ -n "$dir" ]] || return
+  cd "$dir"
+  nvim .
+}
+```
+
+## Open Git UI
+
+```zsh
+gitu() {
+  lazygit
+}
+```
+
+## Kubernetes context dashboard
+
+```zsh
+kwhere() {
+  echo "Context: $(kubectl config current-context)"
+  echo
+  kubectl get ns
+}
+```
+
+## DevOps project bootstrap
+
+```zsh
+devshell() {
+  echo "Repo: $(basename "$PWD")"
+  echo "Branch: $(git branch --show-current 2>/dev/null || true)"
+  echo
+  command -v mise >/dev/null 2>&1 && mise ls || true
+  command -v direnv >/dev/null 2>&1 && direnv status || true
+}
+```
+
+## Open repo in a structured Kitty workspace
+
+```zsh
+workspace() {
+  local dir="${1:-$PWD}"
+
+  "$DEVSTATION_KITTY" \
+    --config "$DEVSTATION_HOME/kitty/kitty.conf" \
+    --single-instance \
+    --instance-group devstation \
+    --directory "$dir" \
+    --session "$DEVSTATION_HOME/kitty/sessions/app-dev.conf"
+}
+```
+
+---
+
+# 26. Recommended default user experience
+
+On first launch:
+
+```text
+1. User opens DevStation.app
+2. App creates ~/Library/Application Support/DevStation
+3. App copies default Kitty, Zsh, Neovim, theme, and session configs
+4. App exports isolated runtime variables
+5. App launches bundled Kitty
+6. Kitty starts /bin/zsh -l using DevStation's ZDOTDIR
+7. Zsh loads DevStation prompt, aliases, functions, and PATH
+8. User lands in a default Kitty session
+9. Neovim opens through bundled nvim when requested
+```
+
+Opening a folder:
+
+```text
+open -a DevStation ~/Code/my-service
+```
+
+Expected behavior:
+
+```text
+DevStation opens Kitty in ~/Code/my-service.
+Zsh inherits the correct environment.
+Neovim uses DevStation's isolated config.
+Project commands work consistently.
+```
+
+Opening config:
+
+```text
+⌘,
+```
+
+Expected behavior:
+
+```text
+A new Kitty tab opens Neovim at ~/Library/Application Support/DevStation.
+```
+
+Switching projects:
+
+```text
+⇧⌘P
+```
+
+Expected behavior:
+
+```text
+A project picker opens using zoxide/fzf.
+Selected project opens in Neovim.
+```
+
+---
+
+# 27. Implementation roadmap
+
+## Phase 1 — Build the app skeleton
+
+Deliver:
+
+```text
+DevStation.app
+Info.plist
+devstation-launch
+icon.icns
+Resources/defaults
+```
+
+Use system-installed Kitty and Neovim temporarily if needed, but keep the launcher contract identical to the final design.
+
+## Phase 2 — Bundle Kitty
+
+Add:
+
+```text
+Contents/Resources/kitty.app
+```
+
+Update launcher:
+
+```zsh
+KITTY_BIN="$APP_RESOURCES/kitty.app/Contents/MacOS/kitty"
+```
+
+Validate:
+
+```text
+Dock launch
+Spotlight launch
+Finder launch
+open -a DevStation
+open -a DevStation ~/Code/foo
+```
+
+## Phase 3 — Bundle Neovim
+
+Add:
+
+```text
+Contents/Resources/nvim/bin/nvim
+Contents/Resources/nvim/share/nvim
+Contents/Resources/nvim/lib
+```
+
+Update launcher:
+
+```zsh
+export DEVSTATION_NVIM="$APP_RESOURCES/nvim/bin/nvim"
+export EDITOR="$DEVSTATION_NVIM"
+export VISUAL="$DEVSTATION_NVIM"
+export GIT_EDITOR="$DEVSTATION_NVIM"
+```
+
+Validate:
+
+```text
+nvim opens from shell
+git commit opens bundled nvim
+Neovim uses DevStation config
+plugins install outside app bundle
+```
+
+## Phase 4 — Add shell contract
+
+Add:
+
+```text
+defaults/zsh/.zshenv
+defaults/zsh/.zprofile
+defaults/zsh/.zshrc
+defaults/zsh/functions
+defaults/zsh/aliases
+```
+
+Validate:
+
+```text
+Normal ~/.zshrc remains untouched
+DevStation shell uses isolated ZDOTDIR
+PATH works when app is launched from Finder
+Homebrew tools are discovered
+```
+
+## Phase 5 — Add shared theme system
+
+Add:
+
+```text
+themes/tokens
+themes/generated
+devstation-theme-build
+```
+
+Generate:
+
+```text
+Kitty theme
+Neovim theme
+Starship theme
+bat theme
+```
+
+## Phase 6 — Add workflow polish
+
+Add:
+
+```text
+Kitty sessions
+Project picker
+DevOps aliases
+Kubernetes helpers
+Git helpers
+devstation doctor
+devstation update
+devstation reset
+```
+
+## Phase 7 — Distribution hardening
+
+Add:
+
+```text
+codesigning
+notarization
+DMG packaging
+migration scripts
+release notes
+config versioning
+rollback support
+```
+
+---
+
+# 28. Definition of done
+
+The objective is complete when:
+
+* `DevStation.app` launches from Finder, Dock, Spotlight, and `open -a`
+* Kitty is bundled and launched from inside the app
+* Neovim is bundled and used as `$EDITOR`, `$VISUAL`, and `$GIT_EDITOR`
+* `/bin/zsh` is used as the shell
+* `ZDOTDIR` isolates DevStation shell config
+* `NVIM_APPNAME` isolates DevStation Neovim config
+* app config lives under `~/Library/Application Support/DevStation`
+* no mutable state is written into the `.app`
+* theme tokens generate Kitty and Neovim themes
+* font rendering is consistent
+* clipboard behavior is predictable
+* project sessions work
+* DevOps tools are discoverable from the GUI-launched app
+* `devstation doctor` reports useful health status
+* app updates do not overwrite user config
+* the bundle can be signed without runtime self-modification problems
+
+---
+
+# Final target statement
+
+The target architecture is:
+
+```text
+A macOS .app bundle that packages Kitty and Neovim, uses system /bin/zsh,
+and coordinates them through a shared DevStation runtime rooted in
+~/Library/Application Support/DevStation.
+```
+
+Kitty provides the terminal UI and session model.
+Zsh provides the shell workflow under an isolated `ZDOTDIR`.
+Neovim provides the editor under an isolated `NVIM_APPNAME`.
+The app provides the launch contract, environment, themes, fonts, clipboard policy, macOS integration, and upgrade boundary.
+
+That is the cleanest version of Option 2: a coherent terminal-based developer workstation with a native macOS application shell, without the fragility of trying to bundle and own the entire Unix userspace.
+

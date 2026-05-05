@@ -1,0 +1,21 @@
+#!/bin/zsh
+set -euo pipefail
+
+local session
+
+session="$(
+  find "$DEVSTATION_HOME/kitty/sessions" \
+    -maxdepth 1 \
+    -type f \
+    -name '*.conf' \
+    | sort \
+    | fzf
+)"
+
+[[ -n "$session" ]] || return 1
+
+"$DEVSTATION_KITTY" \
+  --config "$DEVSTATION_HOME/kitty/kitty.conf" \
+  --session "$session" \
+  --single-instance \
+  --instance-group devstation
